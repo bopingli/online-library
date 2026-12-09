@@ -6,6 +6,11 @@ import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
+import javafx.scene.control.ComboBox;
+import javafx.scene.control.Tab;
+import javafx.scene.control.TabPane;
+import javafx.beans.property.SimpleStringProperty;
+import javafx.scene.layout.GridPane;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
@@ -33,6 +38,12 @@ public class Client extends Application {
 
     private final ObservableList<ItemRow> catalogRows = FXCollections.observableArrayList();
     private final ObservableList<ItemRow> myRows = FXCollections.observableArrayList();
+    private final ObservableList<String[]> loanRows = FXCollections.observableArrayList();
+
+    private boolean librarian;
+    private TabPane tabs;
+    private Tab librarianTab;
+    private Label whoLabel;
 
     private Scene loginScene;
     private Scene mainScene;
@@ -99,12 +110,24 @@ public class Client extends Application {
                     throw new IOException(response.message());
                 }
                 loggedInUser = username;
+                librarian = "LIBRARIAN".equals(response.role());
                 return response.message();
             }, message -> {
                 loginStatusLabel.setText(message);
+                whoLabel.setText("Signed in as " + loggedInUser + " · " + (librarian ? "Librarian" : "Member"));
+                if (librarian && !tabs.getTabs().contains(librarianTab)) {
+                    tabs.getTabs().add(librarianTab);
+                } else if (!librarian) {
+                    tabs.getTabs().remove(librarianTab);
+                }
+                tabs.getSelectionModel().selectFirst();
+                mainStatusLabel.setText(message);
                 stage.setScene(mainScene);
                 refreshCatalog();
                 refreshMyItems();
+                if (librarian) {
+                    refreshLoans();
+                }
             }, error -> loginStatusLabel.setText(error));
         });
 
@@ -184,6 +207,9 @@ public class Client extends Application {
                         mainStatusLabel.setText(response.message());
                         refreshCatalog();
                         refreshMyItems();
+                        if (librarian) {
+                            refreshLoans();
+                        }
                     },
                     error -> mainStatusLabel.setText(error));
         });
@@ -199,6 +225,9 @@ public class Client extends Application {
                         mainStatusLabel.setText(response.message());
                         refreshCatalog();
                         refreshMyItems();
+                        if (librarian) {
+                            refreshLoans();
+                        }
                     },
                     error -> mainStatusLabel.setText(error));
         });
@@ -206,8 +235,10 @@ public class Client extends Application {
         logoutButton.setOnAction(event -> runNetwork(connection::logout,
                 response -> {
                     loggedInUser = null;
+                    librarian = false;
                     catalogRows.clear();
                     myRows.clear();
+                    loanRows.clear();
                     mainStatusLabel.setText("Logged out");
                     stage.setScene(loginScene);
                 },
@@ -231,10 +262,142 @@ public class Client extends Application {
         HBox footer = new HBox(10, mainStatusLabel, logoutButton, quitButton);
         footer.setAlignment(Pos.CENTER_LEFT);
 
-        VBox root = new VBox(10, searchBar, center, footer);
+        VBox catalogPane = new VBox(10, searchBar, center);
+        catalogPane.setPadding(new Insets(10, 0, 0, 0));
+        VBox.setVgrow(center, Priority.ALWAYS);
+        Tab catalogTab = new Tab("Catalog", catalogPane);
+        catalogTab.setClosable(false);
+        librarianTab = new Tab("Librarian", buildLibrarianPane());
+        librarianTab.setClosable(false);
+        tabs = new TabPane(catalogTab);
+        VBox.setVgrow(tabs, Priority.ALWAYS);
+
+        whoLabel = new Label();
+        whoLabel.setStyle("-fx-font-weight: bold");
+
+        VBox root = new VBox(10, whoLabel, tabs, footer);
         root.setPadding(new Insets(10));
 
         mainScene = new Scene(root);
+    }
+
+    /** Tools only librarians see: add and remove items, see every loan, change roles. */
+    private VBox buildLibrarianPane() {
+        ComboBox<String> typeBox = new ComboBox<>(FXCollections.observableArrayList(
+                "Book", "DVD", "Audiobook", "Game", "Magazine"));
+        typeBox.setEditable(true);
+        typeBox.setValue("Book");
+        TextField titleField = new TextField();
+        TextField authorField = new TextField();
+        TextField pagesField = new TextField("0");
+        TextField summaryField = new TextField();
+        TextField copiesField = new TextField("1");
+        Button addButton = new Button("Add to catalog");
+
+        GridPane form = new GridPane();
+        form.setHgap(8);
+        form.setVgap(8);
+        String[] labels = {"Type", "Title", "Author", "Pages", "Summary", "Copies"};
+        javafx.scene.Node[] inputs = {typeBox, titleField, authorField, pagesField, summaryField, copiesField};
+        for (int i = 0; i < labels.length; i++) {
+            form.addRow(i, new Label(labels[i]), inputs[i]);
+        }
+        form.add(addButton, 1, labels.length);
+
+        addButton.setOnAction(event -> {
+            int pages;
+            int copies;
+            try {
+                pages = Integer.parseInt(pagesField.getText().trim());
+                copies = Integer.parseInt(copiesField.getText().trim());
+            } catch (NumberFormatException e) {
+                mainStatusLabel.setText("Pages and copies must be numbers");
+                return;
+            }
+            String type = typeBox.getEditor().getText().trim();
+            runNetwork(() -> connection.addItem(type, titleField.getText(), authorField.getText(),
+                            pages, summaryField.getText(), copies),
+                    response -> {
+                        mainStatusLabel.setText(response.message());
+                        if (response.ok()) {
+                            titleField.clear();
+                            authorField.clear();
+                            summaryField.clear();
+                            pagesField.setText("0");
+                            copiesField.setText("1");
+                        }
+                        refreshCatalog();
+                    },
+                    error -> mainStatusLabel.setText(error));
+        });
+
+        ListView<ItemRow> manageList = new ListView<>(catalogRows);
+        Button removeButton = new Button("Remove Selected");
+        removeButton.setOnAction(event -> {
+            ItemRow selected = manageList.getSelectionModel().getSelectedItem();
+            if (selected == null) {
+                mainStatusLabel.setText("Select an item to remove");
+                return;
+            }
+            runNetwork(() -> connection.removeItem(selected.getId()),
+                    response -> {
+                        mainStatusLabel.setText(response.message());
+                        refreshCatalog();
+                    },
+                    error -> mainStatusLabel.setText(error));
+        });
+
+        TableView<String[]> loansTable = new TableView<>(loanRows);
+        String[] loanHeaders = {"ID", "Title", "Borrowed by"};
+        for (int i = 0; i < loanHeaders.length; i++) {
+            final int col = i;
+            TableColumn<String[], String> column = new TableColumn<>(loanHeaders[i]);
+            column.setCellValueFactory(cell -> new SimpleStringProperty(cell.getValue()[col]));
+            loansTable.getColumns().add(column);
+        }
+        loansTable.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY);
+        loansTable.setPlaceholder(new Label("Nothing is checked out"));
+        Button refreshLoansButton = new Button("Refresh Loans");
+        refreshLoansButton.setOnAction(event -> refreshLoans());
+
+        TextField roleUserField = new TextField();
+        roleUserField.setPromptText("Username");
+        ComboBox<String> roleBox = new ComboBox<>(FXCollections.observableArrayList("MEMBER", "LIBRARIAN"));
+        roleBox.setValue("LIBRARIAN");
+        Button setRoleButton = new Button("Set Role");
+        setRoleButton.setOnAction(event -> {
+            String user = roleUserField.getText().trim();
+            if (user.isEmpty()) {
+                mainStatusLabel.setText("Enter a username");
+                return;
+            }
+            runNetwork(() -> connection.setRole(user, roleBox.getValue()),
+                    response -> mainStatusLabel.setText(response.message()),
+                    error -> mainStatusLabel.setText(error));
+        });
+
+        VBox addPane = new VBox(8, new Label("Add an item"), form);
+        VBox removePane = new VBox(8, new Label("Manage catalog"), manageList, removeButton);
+        VBox.setVgrow(manageList, Priority.ALWAYS);
+        VBox loansPane = new VBox(8, new Label("All checked-out copies"), loansTable, refreshLoansButton);
+        VBox.setVgrow(loansTable, Priority.ALWAYS);
+        HBox panes = new HBox(14, addPane, removePane, loansPane);
+        HBox.setHgrow(removePane, Priority.ALWAYS);
+        HBox.setHgrow(loansPane, Priority.ALWAYS);
+        VBox.setVgrow(panes, Priority.ALWAYS);
+
+        HBox rolesRow = new HBox(8, new Label("Change a member's role"), roleUserField, roleBox, setRoleButton);
+        rolesRow.setAlignment(Pos.CENTER_LEFT);
+
+        VBox pane = new VBox(12, panes, rolesRow);
+        pane.setPadding(new Insets(10, 0, 0, 0));
+        return pane;
+    }
+
+    private void refreshLoans() {
+        runNetwork(connection::loans,
+                rows -> loanRows.setAll(rows),
+                error -> mainStatusLabel.setText(error));
     }
 
     private void refreshCatalog() {

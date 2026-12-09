@@ -34,8 +34,11 @@ public class ClientHandler implements Runnable {
                         Library.Result loginResult = library.login(username, password);
                         if (loginResult.ok()) {
                             loggedInUser = username.trim();
+                            Role role = library.roleOf(loggedInUser);
+                            out.println("OK|" + sanitize(loginResult.message()) + "|" + role.name());
+                        } else {
+                            sendResult(out, loginResult);
                         }
-                        sendResult(out, loginResult);
                 } else if ("LIST".equals(command)) {
                         if (!isLoggedIn(out, loggedInUser)) {
                             continue;
@@ -64,6 +67,39 @@ public class ClientHandler implements Runnable {
                         }
                         String itemId = parts.length > 1 ? parts[1] : "";
                         sendResult(out, library.returnItem(loggedInUser, itemId));
+                } else if ("ADD_ITEM".equals(command)) {
+                        if (!isLibrarian(out, loggedInUser)) {
+                            continue;
+                        }
+                        if (parts.length < 7) {
+                            out.println("ERR|Usage: ADD_ITEM|type|title|author|pages|summary|copies");
+                            continue;
+                        }
+                        sendResult(out, library.addItem(parts[1], parts[2], parts[3],
+                                parseInt(parts[4], 0), parts[5], parseInt(parts[6], 1)));
+                } else if ("REMOVE_ITEM".equals(command)) {
+                        if (!isLibrarian(out, loggedInUser)) {
+                            continue;
+                        }
+                        String itemId = parts.length > 1 ? parts[1] : "";
+                        sendResult(out, library.removeItem(itemId));
+                } else if ("LOANS".equals(command)) {
+                        if (!isLibrarian(out, loggedInUser)) {
+                            continue;
+                        }
+                        List<String[]> loans = library.loans();
+                        out.println("OK|LOANS|" + loans.size());
+                        for (String[] loan : loans) {
+                            out.println("LOAN|" + sanitize(loan[0]) + "|" + sanitize(loan[1]) + "|" + sanitize(loan[2]));
+                        }
+                        out.println("END");
+                } else if ("SET_ROLE".equals(command)) {
+                        if (!isLibrarian(out, loggedInUser)) {
+                            continue;
+                        }
+                        String target = parts.length > 1 ? parts[1] : "";
+                        String role = parts.length > 2 ? parts[2] : "";
+                        sendResult(out, library.setRole(loggedInUser, target, role));
                 } else if ("LOGOUT".equals(command)) {
                         loggedInUser = null;
                         out.println("OK|Logged out");
@@ -87,6 +123,25 @@ public class ClientHandler implements Runnable {
             return false;
         }
         return true;
+    }
+
+    private boolean isLibrarian(PrintWriter out, String loggedInUser) {
+        if (!isLoggedIn(out, loggedInUser)) {
+            return false;
+        }
+        if (!library.isLibrarian(loggedInUser)) {
+            out.println("ERR|Librarians only");
+            return false;
+        }
+        return true;
+    }
+
+    private int parseInt(String value, int fallback) {
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     private void sendResult(PrintWriter out, Library.Result result) {

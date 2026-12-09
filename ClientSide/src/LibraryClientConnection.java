@@ -19,9 +19,63 @@ public class LibraryClientConnection {
         in.readLine();
     }
 
+    /** Logs in. On success the reply's role is "MEMBER" or "LIBRARIAN". */
     public Response login(String username, String password) throws IOException {
         out.println("LOGIN|" + safe(username) + "|" + safe(password));
+        String line = in.readLine();
+        if (line == null) {
+            throw new IOException("Server closed connection");
+        }
+        String[] parts = line.split("\\|", -1);
+        boolean ok = "OK".equals(parts[0]);
+        String message = parts.length > 1 ? parts[1] : "";
+        String role = ok && parts.length > 2 ? parts[2] : "MEMBER";
+        return new Response(ok, message, role);
+    }
+
+    public Response addItem(String type, String title, String author, int pages, String summary, int copies)
+            throws IOException {
+        out.println(String.join("|", "ADD_ITEM", safe(type), safe(title), safe(author),
+                String.valueOf(pages), safe(summary), String.valueOf(copies)));
         return readStatus();
+    }
+
+    public Response removeItem(String itemId) throws IOException {
+        out.println("REMOVE_ITEM|" + safe(itemId));
+        return readStatus();
+    }
+
+    public Response setRole(String username, String role) throws IOException {
+        out.println("SET_ROLE|" + safe(username) + "|" + safe(role));
+        return readStatus();
+    }
+
+    /** Every checked-out copy as {itemId, title, username}. */
+    public List<String[]> loans() throws IOException {
+        out.println("LOANS");
+        String header = in.readLine();
+        if (header == null) {
+            throw new IOException("Server closed connection");
+        }
+        String[] headerParts = header.split("\\|", -1);
+        if (headerParts.length < 2 || !"OK".equals(headerParts[0]) || !"LOANS".equals(headerParts[1])) {
+            throw new IOException(headerParts.length > 1 ? headerParts[1] : "Unexpected response");
+        }
+        List<String[]> rows = new ArrayList<>();
+        while (true) {
+            String line = in.readLine();
+            if (line == null) {
+                throw new IOException("Server closed connection");
+            }
+            if ("END".equals(line)) {
+                break;
+            }
+            String[] parts = line.split("\\|", -1);
+            if (parts.length >= 4 && "LOAN".equals(parts[0])) {
+                rows.add(new String[] {parts[1], parts[2], parts[3]});
+            }
+        }
+        return rows;
     }
 
     public List<ItemRow> listItems() throws IOException {
@@ -145,10 +199,20 @@ public class LibraryClientConnection {
     public static class Response {
         private final boolean ok;
         private final String message;
+        private final String role;
 
         public Response(boolean ok, String message) {
+            this(ok, message, null);
+        }
+
+        public Response(boolean ok, String message, String role) {
             this.ok = ok;
             this.message = message;
+            this.role = role;
+        }
+
+        public String role() {
+            return role;
         }
 
         public boolean ok() {
