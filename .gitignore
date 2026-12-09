@@ -1,0 +1,5 @@
+out/
+ServerSide/out/
+ClientSide/out/
+*.class
+.idea/workspace.xml
