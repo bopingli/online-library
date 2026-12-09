@@ -17,12 +17,19 @@ import java.util.stream.Collectors;
 
 public class Library {
     private final Map<String, LibraryItem> itemsById = new HashMap<>();
-    private final Map<String, String> memberPasswords = new HashMap<>();
+    private final Map<String, Member> members = new HashMap<>();
     private final Path catalogPath;
+    private final Path membersPath;
+
+    public static final String DEFAULT_LIBRARIAN = "librarian";
+    public static final String DEFAULT_LIBRARIAN_PASSWORD = "library";
 
     public Library(String catalogFilePath) {
         this.catalogPath = Paths.get(catalogFilePath);
+        Path parent = catalogPath.getParent();
+        this.membersPath = parent == null ? Paths.get("members.csv") : parent.resolve("members.csv");
         loadCatalog();
+        loadMembers();
     }
 
     public synchronized Result login(String usernameRaw, String passwordRaw) {
@@ -32,16 +39,113 @@ public class Library {
             return Result.error("Username is required");
         }
 
-        if (!memberPasswords.containsKey(username)) {
-            memberPasswords.put(username, password);
+        Member member = members.get(username);
+        if (member == null) {
+            members.put(username, new Member(password, Role.MEMBER));
+            saveMembers();
             return Result.ok("Logged in as new member");
         }
 
-        if (!Objects.equals(memberPasswords.get(username), password)) {
+        if (!Objects.equals(member.password, password)) {
             return Result.error("Invalid password");
         }
 
         return Result.ok("Welcome back");
+    }
+
+    public synchronized Role roleOf(String username) {
+        Member member = members.get(username);
+        return member == null ? null : member.role;
+    }
+
+    public synchronized boolean isLibrarian(String username) {
+        return roleOf(username) == Role.LIBRARIAN;
+    }
+
+    /* ---------- librarian-only operations ---------- */
+
+    public synchronized Result addItem(String typeRaw, String titleRaw, String authorRaw,
+                                       int pages, String summaryRaw, int copies) {
+        String type = clean(typeRaw);
+        String title = clean(titleRaw);
+        String author = clean(authorRaw);
+        String summary = clean(summaryRaw);
+        if (type.isEmpty() || title.isEmpty()) {
+            return Result.error("Type and title are required");
+        }
+        if (copies < 1) {
+            return Result.error("Copies must be at least 1");
+        }
+        if (pages < 0) {
+            return Result.error("Pages cannot be negative");
+        }
+
+        String id = nextId(type);
+        itemsById.put(id, new LibraryItem(id, type, title, author, pages, summary, copies, new HashSet<>()));
+        saveCatalog();
+        return Result.ok("Added " + id + ": " + title);
+    }
+
+    public synchronized Result removeItem(String itemIdRaw) {
+        String itemId = clean(itemIdRaw);
+        LibraryItem item = itemsById.get(itemId);
+        if (item == null) {
+            return Result.error("Unknown item id: " + itemId);
+        }
+        if (!item.getBorrowedBy().isEmpty()) {
+            return Result.error("Can't remove " + itemId + " while copies are checked out");
+        }
+        itemsById.remove(itemId);
+        saveCatalog();
+        return Result.ok("Removed " + itemId + ": " + item.getTitle());
+    }
+
+    public synchronized Result setRole(String actingUser, String targetRaw, String roleRaw) {
+        String target = clean(targetRaw);
+        Role role = Role.parse(roleRaw);
+        if (role == null) {
+            return Result.error("Role must be MEMBER or LIBRARIAN");
+        }
+        Member member = members.get(target);
+        if (member == null) {
+            return Result.error("No member named " + target);
+        }
+        if (target.equals(actingUser) && role != Role.LIBRARIAN) {
+            return Result.error("You can't remove your own librarian role");
+        }
+        member.role = role;
+        saveMembers();
+        return Result.ok(target + " is now a " + role.name().toLowerCase());
+    }
+
+    /** Every checked-out copy as {itemId, title, username}, sorted by item then user. */
+    public synchronized List<String[]> loans() {
+        List<String[]> rows = new ArrayList<>();
+        for (ItemView view : listItems()) {
+            LibraryItem item = itemsById.get(view.getId());
+            List<String> users = new ArrayList<>(item.getBorrowedBy());
+            users.sort(String::compareTo);
+            for (String user : users) {
+                rows.add(new String[] {item.getId(), item.getTitle(), user});
+            }
+        }
+        return rows;
+    }
+
+    private String nextId(String type) {
+        char prefix = Character.toUpperCase(type.charAt(0));
+        if (!Character.isLetter(prefix)) {
+            prefix = 'X';
+        }
+        int n = 1;
+        while (itemsById.containsKey(prefix + String.valueOf(n))) {
+            n++;
+        }
+        return prefix + String.valueOf(n);
+    }
+
+    private static String clean(String value) {
+        return value == null ? "" : value.trim();
     }
 
     public synchronized List<ItemView> listItems() {
@@ -235,6 +339,60 @@ public class Library {
             return "";
         }
         return input.replace(",", " ").replace("\n", " ").replace("\r", " ");
+    }
+
+    private void loadMembers() {
+        try {
+            if (Files.exists(membersPath)) {
+                for (String line : Files.readAllLines(membersPath)) {
+                    String[] parts = line.split(",", -1);
+                    if (parts.length < 3 || parts[0].trim().isEmpty() || line.startsWith("#")) {
+                        continue;
+                    }
+                    Role role = Role.parse(parts[2]);
+                    members.put(parts[0].trim(), new Member(parts[1], role == null ? Role.MEMBER : role));
+                }
+            }
+        } catch (IOException e) {
+            System.out.println("Failed to load members: " + e.getMessage());
+        }
+
+        boolean hasLibrarian = members.values().stream().anyMatch(m -> m.role == Role.LIBRARIAN);
+        if (!hasLibrarian) {
+            members.put(DEFAULT_LIBRARIAN, new Member(DEFAULT_LIBRARIAN_PASSWORD, Role.LIBRARIAN));
+            System.out.println("Created librarian account '" + DEFAULT_LIBRARIAN + "' (password '"
+                    + DEFAULT_LIBRARIAN_PASSWORD + "')");
+            saveMembers();
+        }
+    }
+
+    private void saveMembers() {
+        try {
+            if (membersPath.getParent() != null) {
+                Files.createDirectories(membersPath.getParent());
+            }
+            List<String> names = new ArrayList<>(members.keySet());
+            names.sort(String::compareTo);
+            try (BufferedWriter writer = Files.newBufferedWriter(membersPath)) {
+                for (String name : names) {
+                    Member member = members.get(name);
+                    writer.write(safeCsv(name) + "," + safeCsv(member.password) + "," + member.role.name());
+                    writer.newLine();
+                }
+            }
+        } catch (IOException e) {
+            System.out.println("Failed to save members: " + e.getMessage());
+        }
+    }
+
+    private static class Member {
+        private final String password;
+        private Role role;
+
+        Member(String password, Role role) {
+            this.password = password;
+            this.role = role;
+        }
     }
 
     public static class Result {
